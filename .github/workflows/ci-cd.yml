@@ -1,0 +1,276 @@
+name: Iris MLOps CI-CD
+
+on:
+  push:
+    branches: [main]
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iris-production
+  cancel-in-progress: false
+
+jobs:
+
+  # ======================================
+  # JOB 1 : CODE QUALITY
+  # ======================================
+
+  quality:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install tools
+        run: pip install ruff black
+
+      - name: Ruff
+        run: ruff check .
+
+      - name: Black
+        run: black --check .
+
+
+  # ======================================
+  # JOB 2 : UNIT TESTS
+  # ======================================
+
+  tests:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Pytest
+        run: |
+          python -m pytest -v \
+            --cov=app.main \
+            --cov-report=xml \
+            --junitxml=pytest-report.xml
+
+      - name: Save test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            coverage.xml
+            pytest-report.xml
+
+
+  # ======================================
+  # JOB 3 : SONARQUBE
+  # ======================================
+
+  sonarqube:
+    needs: [quality, tests]
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: test-reports
+
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+
+  # ======================================
+  # JOB 4 : MODEL TRAINING
+  # ======================================
+
+  training:
+    needs: sonarqube
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Train and validate model
+        run: python -m app.train
+
+      - name: Save trained model
+        uses: actions/upload-artifact@v4
+        with:
+          name: trained-model
+          path: model.joblib
+
+      - name: Save MLflow reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mlflow-reports
+          path: |
+            mlflow.db
+            mlruns/
+            mlartifacts/
+
+
+  # ======================================
+  # JOB 5 : PERFORMANCE TESTS
+  # ======================================
+
+  performance:
+    needs: training
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download trained model
+        uses: actions/download-artifact@v4
+        with:
+          name: trained-model
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install JMeter
+        run: |
+          curl -fSL \
+            https://archive.apache.org/dist/jmeter/binaries/apache-jmeter-5.6.3.tgz \
+            -o jmeter.tgz
+
+          tar -xzf jmeter.tgz
+
+      - name: Start FastAPI
+        run: |
+          nohup uvicorn app.main:app \
+            --host 127.0.0.1 \
+            --port 8000 > api.log 2>&1 &
+
+          for i in {1..30}; do
+            if curl -fs http://localhost:8000/health; then
+              exit 0
+            fi
+            sleep 1
+          done
+
+          exit 1
+
+      - name: Execute JMeter
+        run: |
+          apache-jmeter-5.6.3/bin/jmeter \
+            -n \
+            -t performance/test.jmx \
+            -l results.jtl \
+            -e \
+            -o jmeter-report
+
+      - name: Validate performance
+        run: python performance/check_results.py
+
+      - name: Save performance reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-reports
+          path: |
+            results.jtl
+            jmeter-report/
+            api.log
+
+      - name: Prepare application package
+        run: |
+          mkdir release
+          cp -r app release/
+          cp requirements.txt release/
+          cp model.joblib release/
+
+      - name: Save application package
+        uses: actions/upload-artifact@v4
+        with:
+          name: application
+          path: release/
+
+
+  # ======================================
+  # JOB 6 : AZURE DEPLOYMENT
+  # ======================================
+
+  deploy:
+    needs: performance
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Download validated application
+        uses: actions/download-artifact@v4
+        with:
+          name: application
+          path: release
+
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy to Azure
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ vars.AZURE_WEBAPP_NAME }}
+          package: release
+
+      - name: Smoke tests
+        env:
+          APP_URL: ${{ vars.AZURE_WEBAPP_URL }}
+        run: |
+          curl --fail \
+            --retry 12 \
+            --retry-all-errors \
+            --retry-delay 10 \
+            "$APP_URL/health"
+
+          curl --fail "$APP_URL/metrics"
+
+          curl --fail \
+            -X POST "$APP_URL/predict" \
+            -H "Content-Type: application/json" \
+            -d '{"sepal_length":5.1,"sepal_width":3.5,"petal_length":1.4,"petal_width":0.2}'

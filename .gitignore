@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+pytest-report.xml
+mlflow.db
+mlruns/
+mlartifacts/
+model.joblib
+results.jtl
+jmeter-report/
+api.log
+release/
+.env
