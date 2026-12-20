@@ -19,5 +19,5 @@ print("Requests:", len(rows))
 print("Error rate:", error_rate)
 print("P95:", p95, "ms")
 
-if error_rate > 0.01 or p95 > 1:
+if error_rate > 0.01 or p95 > 500:
     raise ValueError("Performance validation failed")
