@@ -8,7 +8,7 @@ from prometheus_fastapi_instrumentator import (
 )
 from pydantic import BaseModel
 
-app = FastAPI(title='Iris MLOps API')
+app = FastAPI(title="Iris MLOps API")
 
 Instrumentator().instrument(app).expose(app)
 
