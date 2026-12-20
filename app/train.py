@@ -70,7 +70,7 @@ def train():
     print("Best model:", best_name)
     print("F1-score:", best_score)
 
-    if best_score < 0.90:
+    if best_score < 0.999:
         raise ValueError("Model validation failed")
 
     joblib.dump(best_model, "model.joblib")
